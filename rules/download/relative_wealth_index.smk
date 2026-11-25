@@ -130,3 +130,36 @@ rule process_rwi_grid:
             {input.gpkg} \
             {output.tiff}
         """
+
+rule process_rwi_error_grid:
+    """Rasterise rwi error points to a grid data format
+
+    -tr specifies x/y resolution, guessed from most common difference between point
+    coordinates:
+
+    def guess_resolution(coords):
+        coords.sort()
+        diffs = np.diff(coords)
+        diffs.sort()
+        # vals, counts = np.unique(diffs, return_counts=True)
+        counts, vals = np.histogram(diffs)
+        return vals[np.argmax(counts)]
+    print("x res:", guess_resolution(gdf.geometry.x.unique())
+    print("y res:", guess_resolution(gdf.geometry.y.unique())
+    """
+    input:
+        gpkg = "data/inputs/rwi/relative_wealth_index_combined.gpkg",
+    output:
+        tiff = "data/inputs/rwi/rwi_error.tif",
+    shell:
+        """
+        gdal_rasterize \
+            -a error \
+            -init -999 \
+            -a_nodata -999 \
+            -tr 2445.9786434 2445.96770335 \
+            -ot Float64 \
+            -of GTiff \
+            {input.gpkg} \
+            {output.tiff}
+        """
