@@ -14,6 +14,24 @@ MN_API = "https://dataverse.harvard.edu/api"
 MN_DIR = "data/inputs/million_neighborhoods"
 
 
+def mn_headers():
+    """
+    Identify ourselves to Dataverse (the default python-requests user agent is often refused with a 403).
+    If the env variable DATAVERSE_API_TOKEN is set, send it too (needed if the record has terms or a guestbook).
+    """
+    import os
+    h = {"User-Agent": "flood-risk-inequality-pipeline/1.0 (University of Oxford; mark.bernhofen@eci.ox.ac.uk)"}
+    if os.environ.get("DATAVERSE_API_TOKEN"):
+        h["X-Dataverse-key"] = os.environ["DATAVERSE_API_TOKEN"]
+    return h
+
+
+def mn_check(r):
+    """Raise with the server's own message, so a refusal says why."""
+    if r.status_code != 200:
+        raise RuntimeError(f"Dataverse returned {r.status_code} for {r.url}: {r.text[:500]}")
+
+
 checkpoint million_neighborhoods_index:
     """
     List every file in the Dataverse record (name, file id, size, checksum) and save it as JSON.
@@ -27,8 +45,9 @@ checkpoint million_neighborhoods_index:
         import requests
         from pathlib import Path
 
-        r = requests.get(f"{MN_API}/datasets/:persistentId/", params={"persistentId": MN_DOI}, timeout=120)
-        r.raise_for_status()
+        r = requests.get(f"{MN_API}/datasets/:persistentId/", params={"persistentId": MN_DOI},
+                         headers=mn_headers(), timeout=120)
+        mn_check(r)
         files = []
         for f in r.json()["data"]["latestVersion"]["files"]:
             df = f["dataFile"]
@@ -73,8 +92,8 @@ rule download_million_neighborhoods_country:
         f = match[0]
 
         tmp = Path(output.parquet + ".tmp")
-        with requests.get(f"{MN_API}/access/datafile/{f['id']}", stream=True, timeout=600) as r:
-            r.raise_for_status()
+        with requests.get(f"{MN_API}/access/datafile/{f['id']}", headers=mn_headers(), stream=True, timeout=600) as r:
+            mn_check(r)
             with open(tmp, "wb") as fh:
                 for chunk in r.iter_content(chunk_size=1 << 20):
                     fh.write(chunk)
