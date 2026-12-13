@@ -28,6 +28,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 import rasterio
+import rasterio.errors
 import shapely
 from rasterio.features import rasterize
 from rasterio.windows import from_bounds
@@ -81,13 +82,22 @@ blocks = blocks[~names.str.startswith("Rest of") & ~names.str.startswith("Peri-u
 logging.info(f"{len(blocks)} blocks in {blocks['urban_center_name'].nunique()} urban centres.")
 
 frames = []
+skipped = []
 with rasterio.open(pop_path) as pop_src, rasterio.open(social_path) as soc_src, rasterio.open(mask_path) as mask_src:
     risk_srcs = [rasterio.open(p) for p in risk_paths]
     for city, b in blocks.groupby("urban_center_name"):
         geoms = shapely.from_wkb(b["geometry"].values)
         bounds = shapely.total_bounds(geoms)
         win = from_bounds(*bounds, transform=pop_src.transform).round_offsets().round_lengths()
-        win = win.intersection(rasterio.windows.Window(0, 0, pop_src.width, pop_src.height))
+        # Skip urban centres smaller than one grid cell, or outside the raster
+        if win.width < 1 or win.height < 1:
+            skipped.append(city)
+            continue
+        try:
+            win = win.intersection(rasterio.windows.Window(0, 0, pop_src.width, pop_src.height))
+        except rasterio.errors.WindowError:
+            skipped.append(city)
+            continue
         transform = pop_src.window_transform(win)
 
         pop = pop_src.read(1, window=win).astype(float)
@@ -109,6 +119,9 @@ with rasterio.open(pop_path) as pop_src, rasterio.open(social_path) as soc_src, 
         frames.append(d)
     for src in risk_srcs:
         src.close()
+
+if skipped:
+    logging.info(f"Skipped {len(skipped)} urban centres smaller than one grid cell or outside the raster: {skipped}")
 
 if not frames:
     raise ValueError(f"No urban centre cells found for {iso3}.")
