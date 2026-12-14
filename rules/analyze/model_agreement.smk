@@ -24,7 +24,8 @@ rule model_agreement_metrics:
     output:
         csv="data/results/social_flood/countries/{ISO3}/model_agreement/{ISO3}_model_agreement_RP100_V-EXP_S-frwi.csv"
     params:
-        pairs={"river": ("JRC", "GIRI"), "coastal": ("Deltares", "LISCoAsT")}
+        pairs={"river": ("JRC", "GIRI"), "coastal": ("Deltares", "LISCoAsT")},
+        return_period=100
     script:
         "./model_agreement_metrics.py"
 """
@@ -50,3 +51,4 @@ rule model_agreement_all_countries:
 Test with
 snakemake -c8 data/results/social_flood/model_agreement_summary_RP100_V-EXP_S-frwi.csv
 """
+

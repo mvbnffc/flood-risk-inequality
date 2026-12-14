@@ -1,7 +1,8 @@
 """
 Who is exposed where flood models agree and where they disagree (exact grid cells).
 
-For each pair of alternative hazard models, every valid populated cell in the country (ADM0 boundary,
+For each pair of alternative hazard models given (river: JRC vs GIRI; coastal: Deltares vs LISCoAsT, which
+exists only at 1-in-100), every valid populated cell in the country (ADM0 boundary,
 population > 0, wealth data, < 50% permanent water) that either model floods goes in one zone:
 
   both      flooded in both models
@@ -38,8 +39,10 @@ if __name__ == "__main__":
         pop_path: str = snakemake.input["pop_file"]
         urban_path: str = snakemake.input["urban_file"]
         mask_path: str = snakemake.input["mask_file"]
-        risk_paths: dict = {k: snakemake.input[k] for k in ("river_a", "river_b", "coast_a", "coast_b")}
+        risk_paths: dict = {k: getattr(snakemake.input, k) for k in ("river_a", "river_b", "coast_a", "coast_b")
+                            if hasattr(snakemake.input, k)}
         pairs: dict = snakemake.params["pairs"]
+        return_period: int = int(snakemake.params["return_period"])
         output_path: str = snakemake.output["csv"]
         iso3: str = snakemake.wildcards.ISO3
     except NameError:
@@ -91,8 +94,12 @@ settlement = np.vectorize(lambda c: DEGURBA.get(int(c), ""), otypes=[object])(ur
 
 rows = []
 for hazard, (name_a, name_b) in pairs.items():
-    a = flooded["river_a" if hazard == "river" else "coast_a"]
-    b = flooded["river_b" if hazard == "river" else "coast_b"]
+    key_a, key_b = ("river_a", "river_b") if hazard == "river" else ("coast_a", "coast_b")
+    if key_a not in flooded or key_b not in flooded:
+        logging.info(f"No {hazard} maps given; skipping the {hazard} pair.")
+        continue
+    a = flooded[key_a]
+    b = flooded[key_b]
     zones = {
         "both": a & b,
         f"{name_a} only": a & ~b,
@@ -103,7 +110,7 @@ for hazard, (name_a, name_b) in pairs.items():
     for zone, z in zones.items():
         m = z & valid
         pz = pop[m]
-        row = {"ISO3": iso3, "hazard": hazard, "zone": zone, "people": pz.sum(),
+        row = {"ISO3": iso3, "return_period": return_period, "hazard": hazard, "zone": zone, "people": pz.sum(),
                "share_of_country_pop": 100 * pz.sum() / p.sum()}
         if pz.sum() > 0:
             row["CI"] = 2 * np.average(rank[m], weights=pz) - 1
