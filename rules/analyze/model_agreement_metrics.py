@@ -21,6 +21,10 @@ For each zone, and for each model's full flooded area for reference, we report:
   * the share of the zone's people in rural areas, towns & semi-dense areas, and cities (GHS-SMOD to
     DEGURBA level 1, as in inequality_metrics_degurba.py), with the share of people whose cell has a
     valid settlement code
+
+Memory: the rasters are read in strips of rows and only the valid populated cells are kept, as 1-D
+arrays. A country the size of Brazil has about 2 billion grid cells, too many to hold several full
+float64 copies in memory.
 """
 
 import logging
@@ -30,6 +34,8 @@ import numpy as np
 import pandas as pd
 import rasterio
 from rasterio.features import geometry_mask
+from rasterio.windows import Window
+from rasterio.windows import transform as window_transform
 
 if __name__ == "__main__":
 
@@ -51,47 +57,71 @@ if __name__ == "__main__":
 logging.basicConfig(format="%(asctime)s %(process)d %(filename)s %(message)s", level=logging.INFO)
 
 FLOOD_THRESHOLD = 1e-6
+STRIP_ROWS = 1024
 DEGURBA = {11: "rural", 12: "rural", 13: "rural",
            21: "towns", 22: "towns", 23: "towns",
            30: "cities"}
 SETTLEMENTS = ["rural", "towns", "cities"]
 
-logging.info(f"Reading rasters for {iso3}.")
-with rasterio.open(pop_path) as src:
-    pop = src.read(1).astype(float)
-    transform = src.transform
-    shape = src.shape
-with rasterio.open(social_path) as src:
-    social = src.read(1).astype(float)
-with rasterio.open(urban_path) as src:
-    urban = src.read(1)
-with rasterio.open(mask_path) as src:
-    water = src.read(1)
-flooded = {}
-for key, path in risk_paths.items():
-    with rasterio.open(path) as src:
-        assert src.shape == shape, f"{path} is not on the population grid"
-        flooded[key] = np.nan_to_num(src.read(1).astype(float), nan=0.0) > FLOOD_THRESHOLD
-
 admin = gpd.read_file(admin_path, layer="ADM0")
-in_country = geometry_mask([g.__geo_interface__ for g in admin.geometry], transform=transform,
-                           invert=True, out_shape=shape)
+geoms = [g.__geo_interface__ for g in admin.geometry]
 
-valid = (in_country & (pop > 0) & np.isfinite(social) & (social != -999) & ~(water > 50))
-logging.info(f"{valid.sum()} valid cells, {pop[valid].sum() / 1e6:.2f} M people.")
+srcs = {"pop": rasterio.open(pop_path), "social": rasterio.open(social_path),
+        "urban": rasterio.open(urban_path), "water": rasterio.open(mask_path)}
+srcs.update({k: rasterio.open(p) for k, p in risk_paths.items()})
+shape = srcs["pop"].shape
+transform = srcs["pop"].transform
+for name, src in srcs.items():
+    assert src.shape == shape, f"{name} ({src.name}) is not on the population grid"
+
+logging.info(f"Reading {iso3} ({shape[0]} x {shape[1]} cells) in strips of {STRIP_ROWS} rows.")
+keep = {k: [] for k in ["pop", "social", "urban"] + list(risk_paths)}
+for row0 in range(0, shape[0], STRIP_ROWS):
+    window = Window(0, row0, shape[1], min(STRIP_ROWS, shape[0] - row0))
+    pop = srcs["pop"].read(1, window=window)
+    valid = pop > 0
+    if not valid.any():
+        continue
+    social = srcs["social"].read(1, window=window)
+    water = srcs["water"].read(1, window=window)
+    valid &= np.isfinite(social) & (social != -999) & ~(water > 50)
+    if not valid.any():
+        continue
+    in_country = geometry_mask(geoms, transform=window_transform(window, transform),
+                               invert=True, out_shape=pop.shape)
+    valid &= in_country
+    if not valid.any():
+        continue
+    keep["pop"].append(pop[valid].astype(np.float64))
+    keep["social"].append(social[valid])
+    keep["urban"].append(srcs["urban"].read(1, window=window)[valid])
+    for k in risk_paths:
+        keep[k].append(srcs[k].read(1, window=window)[valid] > FLOOD_THRESHOLD)  # NaN counts as dry
+for src in srcs.values():
+    src.close()
+
+pop = np.concatenate(keep.pop("pop"))
+social = np.concatenate(keep.pop("social"))
+urban = np.concatenate(keep.pop("urban"))
+flooded = {k: np.concatenate(v) for k, v in keep.items()}
+del keep
+logging.info(f"{len(pop)} valid cells, {pop.sum() / 1e6:.2f} M people.")
 
 # National population-weighted fractional rank by wealth (poorest = 0)
-p = pop[valid]
-order = np.argsort(social[valid], kind="stable")
-cum = np.cumsum(p[order])
-rank_valid = np.empty(len(p))
-rank_valid[order] = (cum - p[order] / 2) / cum[-1]
-rank = np.full(shape, np.nan)
-rank[valid] = rank_valid
-fifth = np.full(shape, -1, dtype=int)
-fifth[valid] = np.minimum((rank_valid * 5).astype(int), 4)
-settlement = np.vectorize(lambda c: DEGURBA.get(int(c), ""), otypes=[object])(urban)
+order = np.argsort(social, kind="stable")
+cum = np.cumsum(pop[order])
+rank = np.empty(len(pop))
+rank[order] = (cum - pop[order] / 2) / cum[-1]
+del order, cum, social
+fifth = np.minimum((rank * 5).astype(np.int8), 4)
 
+# Settlement class: 0 rural, 1 towns, 2 cities, -1 no valid code
+settlement = np.full(len(pop), -1, dtype=np.int8)
+for code, name in DEGURBA.items():
+    settlement[urban == code] = SETTLEMENTS.index(name)
+del urban
+
+total_pop = pop.sum()
 rows = []
 for hazard, (name_a, name_b) in pairs.items():
     key_a, key_b = ("river_a", "river_b") if hazard == "river" else ("coast_a", "coast_b")
@@ -107,20 +137,20 @@ for hazard, (name_a, name_b) in pairs.items():
         f"{name_a} (all)": a,
         f"{name_b} (all)": b,
     }
-    for zone, z in zones.items():
-        m = z & valid
+    for zone, m in zones.items():
         pz = pop[m]
         row = {"ISO3": iso3, "return_period": return_period, "hazard": hazard, "zone": zone, "people": pz.sum(),
-               "share_of_country_pop": 100 * pz.sum() / p.sum()}
+               "share_of_country_pop": 100 * pz.sum() / total_pop}
         if pz.sum() > 0:
             row["CI"] = 2 * np.average(rank[m], weights=pz) - 1
+            fz = fifth[m]
             for q in range(5):
-                row[f"fifth{q + 1}_pct"] = 100 * pz[fifth[m] == q].sum() / pz.sum()
+                row[f"fifth{q + 1}_pct"] = 100 * pz[fz == q].sum() / pz.sum()
             s = settlement[m]
-            row["settlement_coded_pct"] = 100 * pz[s != ""].sum() / pz.sum()
-            coded = pz[s != ""].sum()
-            for c in SETTLEMENTS:
-                row[f"{c}_pct"] = 100 * pz[s == c].sum() / coded if coded > 0 else np.nan
+            coded = pz[s >= 0].sum()
+            row["settlement_coded_pct"] = 100 * coded / pz.sum()
+            for i, c in enumerate(SETTLEMENTS):
+                row[f"{c}_pct"] = 100 * pz[s == i].sum() / coded if coded > 0 else np.nan
         rows.append(row)
 
 out = pd.DataFrame(rows)
